@@ -79,7 +79,12 @@ def main(config_name: str, max_frames: int | None = None):
 
     norm_stats = {key: stats.get_statistics() for key, stats in stats.items()}
 
-    output_path = config.assets_dirs / data_config.repo_id
+    # ``repo_id`` may be a list for multi-dataset configs; the shared norm
+    # stats live under the (single) ``asset_id`` resolved by the factory.
+    asset_id = data_config.asset_id
+    if isinstance(asset_id, (list, tuple)):
+        asset_id = asset_id[0]
+    output_path = config.assets_dirs / asset_id
     print(f"Writing stats to: {output_path}")
     normalize.save(output_path, norm_stats)
 

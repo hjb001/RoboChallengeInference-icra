@@ -186,23 +186,35 @@ class LeRobotG2DataConfig(DataConfigFactory):
     Data config for G2 dual-arm mobile robot dataset in LeRobot format.
     Aligned with pi05 pretrained action space layout:
 
-    Action (24D, all absolute):
-      dim 0-6:   left arm 7 joints
-      dim 7:     left effector
-      dim 8-14:  right arm 7 joints
-      dim 15:    right effector
-      dim 16-20: waist 5 joints
-      dim 21-23: base velocity vx,vy,vw
+    Action (24D):
+      dim 0-6:   left arm 7 joints       (delta)
+      dim 7:     left effector           (absolute)
+      dim 8-14:  right arm 7 joints      (delta)
+      dim 15:    right effector          (absolute)
+      dim 16-20: waist 5 joints          (absolute)
+      dim 21-23: base velocity vx,vy,vw  (absolute)
 
     State (26D):
       dim 0-6:   left arm 7 joints
-      dim 7:     left effector
+      dim 7:     left effector           (zeroed: gripper label leakage)
       dim 8-14:  right arm 7 joints
-      dim 15:    right effector
+      dim 15:    right effector          (zeroed: gripper label leakage)
       dim 16-20: waist 5 joints
       dim 21-23: robot position xyz
       dim 24-25: robot orientation (z, w)
     """
+
+    # Length 26: True dims are zeroed in state to block gripper label leakage
+    # (gripper action stays absolute, so state[7] and state[15] would be the
+    # previous-step target; mask them so the model can't copy from state).
+    state_mask: Sequence[bool] = dataclasses.field(
+        default_factory=lambda: _transforms.make_bool_mask(-7, 1, -7, 1, -5, -5)
+    )
+    # Length 24: True dims are repacked into delta space (action -= state).
+    # Delta only on the 14 arm joints; effectors / waist / base stay absolute.
+    delta_action_mask: Sequence[bool] = dataclasses.field(
+        default_factory=lambda: _transforms.make_bool_mask(7, -1, 7, -1, -5, -3)
+    )
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -221,10 +233,15 @@ class LeRobotG2DataConfig(DataConfigFactory):
             ]
         )
         data_transforms = _transforms.Group(
-            inputs=[g2_policy.G2Inputs(model_type=model_config.model_type)],
-            outputs=[g2_policy.G2Outputs()],
+            inputs=[
+                g2_policy.G2Inputs(model_type=model_config.model_type, state_mask=self.state_mask),
+                _transforms.DeltaActions(self.delta_action_mask),
+            ],
+            outputs=[
+                _transforms.AbsoluteActions(self.delta_action_mask),
+                g2_policy.G2Outputs(),
+            ],
         )
-        # All 24 action dims use absolute values (no delta transform)
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
@@ -359,40 +376,48 @@ _CONFIGS = [
         save_interval=5_000,
         keep_period=25_000,
     ),
-    #
-    # Debugging configs.
-    #
+    # Joint multi-task fine-tuning on the two robochallenge-wbc G2 datasets
+    # (single-arm + dual-arm grasp_the_drink). Both share the 26D state / 24D
+    # action layout, so a single shared norm_stats.json under asset_id
+    # ``robochallenge_wbc`` is used across both datasets.
     TrainConfig(
-        name="debug",
-        data=FakeDataConfig(),
-        batch_size=2,
-        model=pi0_config.Pi0Config(paligemma_variant="dummy", action_expert_variant="dummy"),
-        save_interval=100,
-        overwrite=True,
-        exp_name="debug",
-        num_train_steps=10,
-        wandb_enabled=False,
-    ),
-    TrainConfig(
-        name="debug_restore",
-        data=FakeDataConfig(),
-        batch_size=2,
-        model=pi0_config.Pi0Config(paligemma_variant="dummy", action_expert_variant="dummy"),
-        weight_loader=weight_loaders.CheckpointWeightLoader("./checkpoints/debug/debug/9/params"),
-        overwrite=True,
-        exp_name="debug",
-        num_train_steps=10,
-        wandb_enabled=False,
-    ),
-    TrainConfig(
-        name="debug_pi05",
-        model=pi0_config.Pi0Config(pi05=True, paligemma_variant="dummy", action_expert_variant="dummy"),
-        data=FakeDataConfig(),
-        batch_size=2,
-        num_train_steps=10,
-        overwrite=True,
-        exp_name="debug_pi05",
-        wandb_enabled=False,
+        name="pi05_g2_wbc_multi",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=50,
+        ),
+        data=LeRobotG2DataConfig(
+            repo_id=[
+                "/workspace/aether_vla/data/robochallenge-wbc/grasp_the_drink",
+                "/workspace/aether_vla/data/robochallenge-wbc/grasp_the_drink_with_both_hands",
+            ],
+            assets=AssetsConfig(
+                assets_dir=None,
+                asset_id="robochallenge_wbc",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/workspace/aether_vla/RoboChallengeInference/checkpoints/pi05_g2_wbc_multi/base/49999/params"
+        ),
+        lr_schedule=_optimizer.WSDSSchedule(
+            warmup_steps=0,
+            peak_lr=2e-5,
+            min_lr=3e-6,
+            checkpoint_steps=(
+                55000, 60000, 65000, 70000, 75000, 80000, 85000, 90000, 95000, 100000,
+            ),
+            decay_fraction=0.1,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        num_train_steps=100_000,
+        batch_size=64,
+        num_workers=42,
+        save_interval=5000,
+        keep_period=10000,
+        log_interval=20,
     ),
 ]
 

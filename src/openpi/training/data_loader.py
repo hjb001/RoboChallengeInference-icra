@@ -50,6 +50,15 @@ class TransformedDataset(Dataset[T_co]):
     def __len__(self) -> int:
         return len(self._dataset)
 
+    def __getattr__(self, name: str):
+        # Proxy attribute access to the underlying dataset so that
+        # ``MultiLeRobotDataset`` (which reads ``num_frames`` and other
+        # metadata off each sub-dataset) keeps working when sub-datasets
+        # are wrapped here for per-repo prompt injection.
+        if name == "_dataset":
+            raise AttributeError(name)
+        return getattr(self._dataset, name)
+
 
 class FakeDataset(Dataset):
     def __init__(self, model_config: _model.BaseModelConfig, num_samples: int):
@@ -91,6 +100,27 @@ def create_torch_dataset(
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
+
+    if isinstance(repo_id, (list, tuple)):
+        repo_ids = list(repo_id)
+        dataset_metas = [lerobot_dataset.LeRobotDatasetMetadata(r) for r in repo_ids]
+        dataset = lerobot_dataset.MultiLeRobotDataset(
+            repo_ids,
+            delta_timestamps={
+                key: [t / dm.fps for t in range(action_horizon)]
+                for dm in dataset_metas
+                for key in data_config.action_sequence_keys
+            },
+            tolerances_s=dict.fromkeys(repo_ids, 0.035),
+        )
+        if data_config.prompt_from_task:
+            for n, d in enumerate(dataset._datasets):
+                dataset._datasets[n] = TransformedDataset(
+                    d, [_transforms.PromptFromLeRobotTask(dataset_metas[n].tasks)]
+                )
+        for i, d in enumerate(dataset._datasets):
+            logging.info(f"Dataset {i} ({repo_ids[i]}) has {len(d)} frames.")
+        return dataset
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     dataset = lerobot_dataset.LeRobotDataset(

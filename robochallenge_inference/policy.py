@@ -54,6 +54,67 @@ ACTION_DIM = 24
 
 
 # ---------------------------------------------------------------------------
+# Temporal ensembling
+# ---------------------------------------------------------------------------
+
+
+class TemporalEnsembler:
+    """ACT-style exponential temporal averaging across overlapping action chunks.
+
+    At each replan we ``add_chunk`` a fresh prediction (age 0). Previously
+    inserted chunks "age" by one every time we add a new one. ``get_actions(k)``
+    pops the next ``k`` actions, where the j-th output is::
+
+        a_j = sum_i  w_i * chunk_i[j]   /   sum_i w_i,   w_i = exp(-alpha * age_i)
+
+    summed over chunks that still cover position ``j``. Newer chunks dominate;
+    older chunks act as a low-pass filter that smooths out single-shot jitter.
+
+    Only meaningful when paired with K-step replanning (``k`` < chunk horizon),
+    because without overlap there is only ever one chunk in the buffer.
+    """
+
+    def __init__(self, alpha: float = 0.01):
+        self.alpha = float(alpha)
+        # Newest chunk at index 0 → enumerate index == age in replans.
+        self._buffer: list[np.ndarray] = []
+
+    def add_chunk(self, chunk: np.ndarray) -> None:
+        chunk = np.asarray(chunk, dtype=np.float32)
+        if chunk.ndim != 2:
+            raise ValueError(f"chunk must be 2D (T, D), got shape {chunk.shape}")
+        self._buffer.insert(0, chunk.copy())
+
+    def get_actions(self, k: int) -> np.ndarray:
+        if not self._buffer:
+            return np.zeros((0, ACTION_DIM), dtype=np.float32)
+        action_dim = self._buffer[0].shape[-1]
+        if k <= 0:
+            return np.zeros((0, action_dim), dtype=np.float32)
+
+        out: list[np.ndarray] = []
+        for j in range(k):
+            contribs = [(age, c[j]) for age, c in enumerate(self._buffer) if j < len(c)]
+            if not contribs:
+                break
+            ages = np.fromiter((a for a, _ in contribs), dtype=np.float32, count=len(contribs))
+            stacked = np.stack([v for _, v in contribs], axis=0)
+            w = np.exp(-self.alpha * ages)
+            w /= w.sum()
+            out.append((w[:, None] * stacked).sum(axis=0))
+
+        consumed = len(out)
+        self._buffer = [c[consumed:] for c in self._buffer if len(c) > consumed]
+
+        if not out:
+            return np.zeros((0, action_dim), dtype=np.float32)
+        return np.stack(out, axis=0).astype(np.float32, copy=False)
+
+    def reset(self) -> None:
+        self._buffer = []
+
+
+# ---------------------------------------------------------------------------
 # Observation helpers
 # ---------------------------------------------------------------------------
 
@@ -254,17 +315,12 @@ class Pi05Policy:
 
     # -- public API ---------------------------------------------------------
 
-    def run_policy(self, state: dict, prompt: str) -> list[dict]:
-        """Decode cameras → build state → infer → unpack into action dicts.
+    def predict_actions(self, state: dict, prompt: str) -> np.ndarray:
+        """Run the model and return raw absolute actions of shape ``(T, ACTION_DIM)``.
 
-        Args:
-            state: The dict returned by ``InterfaceClient.get_state``.
-            prompt: Language instruction built by ``GPUClient._process_prompt``.
-
-        Returns:
-            ``list[dict]`` ready to be POSTed via ``InterfaceClient.post_actions``.
+        Split out from ``run_policy`` so callers (e.g. K-step replan, temporal
+        ensembling) can manipulate the chunk before turning it into action dicts.
         """
-        rp = state["robot_position"]
         cameras = state.get("camera") or {}
         sz = self.IMG_SIZE
 
@@ -288,4 +344,18 @@ class Pi05Policy:
             raise
 
         actions = np.asarray(result["actions"], dtype=np.float32)
-        return _actions_to_robo_dicts(actions[..., :ACTION_DIM], rp["head_joint_position"])
+        return actions[..., :ACTION_DIM]
+
+    @staticmethod
+    def actions_to_dicts(actions: np.ndarray, state: dict) -> list[dict]:
+        """Convert a ``(T, ACTION_DIM)`` array into RoboChallenge action dicts.
+
+        The head joints are not predicted by the model — they are held at the
+        latest observed position for the entire chunk.
+        """
+        head = state["robot_position"]["head_joint_position"]
+        return _actions_to_robo_dicts(actions, head)
+
+    def run_policy(self, state: dict, prompt: str) -> list[dict]:
+        """Convenience: ``predict_actions`` + ``actions_to_dicts`` in one call."""
+        return self.actions_to_dicts(self.predict_actions(state, prompt), state)

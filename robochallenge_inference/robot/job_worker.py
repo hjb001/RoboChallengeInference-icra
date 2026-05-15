@@ -38,6 +38,11 @@ def process_job(client, gpu_client, job_id, robot_id,
         if r.status_code != 200:
             return
 
+        # Drop any per-trial inference state (ensemble buffer, etc.) so it
+        # doesn't leak across independent jobs.
+        if hasattr(gpu_client, "reset"):
+            gpu_client.reset()
+
         start_time = time.time()
         while True:
             device, status, task_id, index = client.get_job_status(job_id)

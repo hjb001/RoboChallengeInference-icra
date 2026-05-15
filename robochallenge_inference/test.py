@@ -28,6 +28,8 @@ def process_job(client, gpu_client, job_id, robot_id, target_objects,
                 cameras, image_width, image_height, action_type, action_freq,
                 max_wait=600):
     try:
+        if hasattr(gpu_client, "reset"):
+            gpu_client.reset()
         start_time = time.time()
         while True:
             playback = client.get_status()
@@ -78,6 +80,14 @@ def main():
                         help='Target object names used to build the prompt')
     parser.add_argument('--action-freq', dest='action_freq', type=float, default=30.0,
                         help='Action trajectory sampling rate in Hz')
+    parser.add_argument('--replan-k', dest='replan_k', type=int, default=None,
+                        help='Execute only the first K actions of each predicted chunk before re-inferring. '
+                             'Default (None) posts the full chunk.')
+    parser.add_argument('--temporal-ensemble', dest='temporal_ensemble', action='store_true',
+                        help='Enable ACT-style exponential temporal averaging across overlapping recent chunks. '
+                             'Only meaningful when --replan-k is set and smaller than the action horizon.')
+    parser.add_argument('--ensemble-alpha', dest='ensemble_alpha', type=float, default=0.01,
+                        help='Decay factor for temporal ensemble weights (higher = more weight on the latest chunk).')
 
     args = parser.parse_args()
 
@@ -95,7 +105,12 @@ def main():
         train_config_name=args.train_config,
         device=args.device,
     )
-    gpu_client = GPUClient(policy)
+    gpu_client = GPUClient(
+        policy,
+        replan_k=args.replan_k,
+        temporal_ensemble=args.temporal_ensemble,
+        ensemble_alpha=args.ensemble_alpha,
+    )
 
     jobs = list(DEFAULT_JOBS)
     while jobs:

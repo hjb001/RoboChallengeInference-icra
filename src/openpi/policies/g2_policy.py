@@ -20,6 +20,7 @@ State (26D):
   dim 24-25: robot orientation (z, w)
 """
 
+from collections.abc import Sequence
 import dataclasses
 
 import einops
@@ -55,9 +56,16 @@ def _parse_image(image) -> np.ndarray:
 @dataclasses.dataclass(frozen=True)
 class G2Inputs(transforms.DataTransformFn):
     model_type: _model.ModelType
+    # Boolean mask over the 26-D state. Dims with True are zeroed out before
+    # normalization. Used to block label leakage when an action dim is absolute
+    # while the corresponding state dim equals the previous-step action (e.g.
+    # gripper at state dim 7 / 15). None means no masking.
+    state_mask: Sequence[bool] | None = None
 
     def __call__(self, data: dict) -> dict:
-        state = np.asarray(data["observation/state"], dtype=np.float32)
+        state = np.array(data["observation/state"], dtype=np.float32, copy=True)
+        if self.state_mask is not None:
+            state[..., np.asarray(self.state_mask)] = 0.0
 
         head_image = _parse_image(data["observation/head_color"])
         left_hand_image = _parse_image(data["observation/hand_left_color"])
